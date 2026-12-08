@@ -166,6 +166,27 @@ const NOISY_LOG_EVENTS = new Set([
   'Network.loadingFinished',
 ])
 
+const VERBOSE_CDP_LOG_ENABLED = (() => {
+  const value = process.env.PLAYWRITER_VERBOSE_LOG?.toLowerCase()
+  return value === '1' || value === 'true'
+})()
+
+const EXTENSION_PING_PAYLOAD = JSON.stringify({ method: 'ping' })
+const EXTENSION_PING_INTERVAL_MS = 15_000
+const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 15 * 60 * 1000
+const DEFAULT_RELAY_IDLE_EXIT_MS = 5 * 60 * 1000
+
+function parseOptionalMs(envValue: string | undefined, fallbackMs: number): number {
+  if (envValue === undefined || envValue.trim() === '') {
+    return fallbackMs
+  }
+  const parsed = Number(envValue)
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return fallbackMs
+  }
+  return Math.floor(parsed)
+}
+
 export type RelayServer = {
   close(): void
   on<K extends keyof RelayServerEvents>(event: K, listener: RelayServerEvents[K]): void
@@ -180,6 +201,9 @@ export async function startPlayWriterCDPRelayServer({
   cdpLogger,
   sessionCounterFile,
   onDrained,
+  onIdle,
+  sessionIdleTimeoutMs,
+  relayIdleExitMs,
   extensionTimeouts,
 }: {
   port?: number
@@ -191,6 +215,12 @@ export async function startPlayWriterCDPRelayServer({
   sessionCounterFile?: string
   /** Called when a `/cli/drain` request finished waiting for running executes. Daemons exit the process here. Default: close the server */
   onDrained?: () => void
+  /** Called when the relay has had no sessions, clients, or recordings for relayIdleExitMs. */
+  onIdle?: () => void
+  /** Idle timeout before local extension sessions are disposed (0 disables). */
+  sessionIdleTimeoutMs?: number
+  /** Idle timeout before calling onIdle when relay has no active sessions/clients (0 disables). */
+  relayIdleExitMs?: number
   /** Timeouts for commands forwarded to the extension, in ms. Tests pass short values */
   extensionTimeouts?: Partial<typeof DEFAULT_EXTENSION_TIMEOUTS>
 } = {}): Promise<RelayServer> {
@@ -201,6 +231,7 @@ export async function startPlayWriterCDPRelayServer({
   const relayInstanceId = crypto.randomUUID()
   const store = relayState.createRelayStore()
   const extensionDownloadBehavior = new Map<string, Protocol.Browser.SetDownloadBehaviorRequest>()
+  let relayIdleSince: number | null = null
 
   const resolvedCdpLogger = cdpLogger || createCdpLogger()
   const logCdpJson = (entry: CdpLogEntry) => {
@@ -307,8 +338,8 @@ export async function startPlayWriterCDPRelayServer({
         return
       }
       // Local: the extension service worker needs a real message to stay alive.
-      ws.send(JSON.stringify({ method: 'ping' }))
-    }, 5000)
+      ws.send(EXTENSION_PING_PAYLOAD)
+    }, EXTENSION_PING_INTERVAL_MS)
 
     store.setState((s) => relayState.updateExtensionIO(s, { extensionId, pingInterval }))
   }
@@ -339,7 +370,7 @@ export async function startPlayWriterCDPRelayServer({
     id?: number
     source?: 'extension' | 'server'
   }) {
-    if (NOISY_LOG_EVENTS.has(method)) {
+    if (!VERBOSE_CDP_LOG_ENABLED || !logger || NOISY_LOG_EVENTS.has(method)) {
       return
     }
 
@@ -393,7 +424,7 @@ export async function startPlayWriterCDPRelayServer({
   }) {
     const messageToSend = source === 'server' && 'method' in message ? { ...message, __serverGenerated: true } : message
 
-    if (!('method' in message && NOISY_LOG_EVENTS.has(message.method))) {
+    if (resolvedCdpLogger.enabled && !('method' in message && NOISY_LOG_EVENTS.has(message.method))) {
       logCdpJson({
         timestamp: new Date().toISOString(),
         direction: 'to-playwright',
@@ -403,7 +434,7 @@ export async function startPlayWriterCDPRelayServer({
       })
     }
 
-    if ('method' in message) {
+    if (VERBOSE_CDP_LOG_ENABLED && 'method' in message) {
       logCdpMessage({
         direction: 'to-playwright',
         clientId,
@@ -414,27 +445,11 @@ export async function startPlayWriterCDPRelayServer({
       })
     }
 
-    const messageStr = JSON.stringify(messageToSend)
-
-    // Helper to safely send to a WebSocket, catching errors from closing connections.
-    // When a Playwright client closes its WebSocket, there's a race window where:
-    // 1. Playwright's _onClose runs (clears callbacks map)
-    // 2. We might still have messages in flight or try to send
-    // This can cause "Assertion error" in Playwright's crConnection.js if a response
-    // arrives after callbacks were cleared. We wrap in try-catch to handle this gracefully.
-    const safeSend = (client: relayState.PlaywrightClient) => {
-      try {
-        client.ws.send(messageStr)
-      } catch (e) {
-        // WebSocket might be closing/closed - this is expected during disconnect
-        logger?.log(pc.gray(`[Relay] Skipped sending to closing client ${client.id}: ${(e as Error).message}`))
-      }
-    }
-
+    const recipients: relayState.PlaywrightClient[] = []
     if (clientId) {
       const client = store.getState().playwrightClients.get(clientId)
       if (client) {
-        safeSend(client)
+        recipients.push(client)
       }
     } else {
       const { playwrightClients, extensions } = store.getState()
@@ -447,7 +462,28 @@ export async function startPlayWriterCDPRelayServer({
         if (target && !canClientSeeTarget({ client, target })) {
           continue
         }
-        safeSend(client)
+        recipients.push(client)
+      }
+    }
+
+    if (recipients.length === 0) {
+      return
+    }
+
+    const messageStr = JSON.stringify(messageToSend)
+
+    // Helper to safely send to a WebSocket, catching errors from closing connections.
+    // When a Playwright client closes its WebSocket, there's a race window where:
+    // 1. Playwright's _onClose runs (clears callbacks map)
+    // 2. We might still have messages in flight or try to send
+    // This can cause "Assertion error" in Playwright's crConnection.js if a response
+    // arrives after callbacks were cleared. We wrap in try-catch to handle this gracefully.
+    for (const client of recipients) {
+      try {
+        client.ws.send(messageStr)
+      } catch (e) {
+        // WebSocket might be closing/closed - this is expected during disconnect
+        logger?.log(pc.gray(`[Relay] Skipped sending to closing client ${client.id}: ${(e as Error).message}`))
       }
     }
   }
@@ -564,7 +600,7 @@ export async function startPlayWriterCDPRelayServer({
 
     const message = { id, method, params }
 
-    const forwardCdpParams = method === 'forwardCDPCommand' ? getForwardCdpParams(params) : undefined
+    const forwardCdpParams = resolvedCdpLogger.enabled && method === 'forwardCDPCommand' ? getForwardCdpParams(params) : undefined
     if (forwardCdpParams) {
       logCdpJson({
         timestamp: new Date().toISOString(),
@@ -1545,6 +1581,11 @@ export async function startPlayWriterCDPRelayServer({
     return `ws://${hostHeader}/cdp`
   }
 
+  app.use('/cli/*', async (_c, next) => {
+    relayIdleSince = null
+    return next()
+  })
+
   app.get('/', (c) => {
     return c.text('OK')
   })
@@ -1732,6 +1773,7 @@ export async function startPlayWriterCDPRelayServer({
 
       return {
         async onOpen(_event, ws) {
+          relayIdleSince = null
           if (store.getState().playwrightClients.has(clientId)) {
             logger?.log(pc.yellow(`Rejecting duplicate Playwright clientId: ${clientId}`))
             ws.close(4004, 'Duplicate Playwright clientId')
@@ -1782,20 +1824,24 @@ export async function startPlayWriterCDPRelayServer({
 
           const { id, sessionId, method, params, source } = message
 
-          logCdpJson({
-            timestamp: new Date().toISOString(),
-            direction: 'from-playwright',
-            clientId,
-            message,
-          })
+          if (resolvedCdpLogger.enabled) {
+            logCdpJson({
+              timestamp: new Date().toISOString(),
+              direction: 'from-playwright',
+              clientId,
+              message,
+            })
+          }
 
-          logCdpMessage({
-            direction: 'from-playwright',
-            clientId,
-            method,
-            sessionId,
-            id,
-          })
+          if (VERBOSE_CDP_LOG_ENABLED) {
+            logCdpMessage({
+              direction: 'from-playwright',
+              clientId,
+              method,
+              sessionId,
+              id,
+            })
+          }
 
           emitter.emit('cdp:command', { clientId, command: message })
 
@@ -2230,6 +2276,9 @@ export async function startPlayWriterCDPRelayServer({
             // Keep-alive response, nothing to do
           } else if (message.method === 'log') {
             const { level, args } = message.params
+            if (!VERBOSE_CDP_LOG_ENABLED && level === 'debug') {
+              return
+            }
             const logFn = (logger as Record<string, unknown>)?.[level] as ((...args: unknown[]) => void) | undefined
             const logFunc = logFn || logger?.log
             const prefix = pc.yellow(`[Extension] [${level.toUpperCase()}]`)
@@ -2249,7 +2298,7 @@ export async function startPlayWriterCDPRelayServer({
               return
             }
 
-            if (!NOISY_LOG_EVENTS.has(method)) {
+            if (resolvedCdpLogger.enabled && !NOISY_LOG_EVENTS.has(method)) {
               logCdpJson({
                 timestamp: new Date().toISOString(),
                 direction: 'from-extension',
@@ -2257,12 +2306,14 @@ export async function startPlayWriterCDPRelayServer({
               })
             }
 
-            logCdpMessage({
-              direction: 'from-extension',
-              method,
-              sessionId,
-              params,
-            })
+            if (VERBOSE_CDP_LOG_ENABLED) {
+              logCdpMessage({
+                direction: 'from-extension',
+                method,
+                sessionId,
+                params,
+              })
+            }
 
             const cdpEvent: CDPEventBase = { method, sessionId, params }
             if (method === 'Inspector.workerScriptLoaded' && sessionId) {
@@ -3929,6 +3980,66 @@ export async function startPlayWriterCDPRelayServer({
       logger?.error('[Headless] Idle cleanup failed:', error)
     }
   }, 60_000)
+  cloudIdleInterval.unref()
+  headlessIdleInterval.unref()
+
+  const resolvedSessionIdleMs =
+    sessionIdleTimeoutMs ?? parseOptionalMs(process.env.PLAYWRITER_SESSION_IDLE_MS, DEFAULT_SESSION_IDLE_TIMEOUT_MS)
+  const resolvedRelayIdleExitMs =
+    relayIdleExitMs ?? parseOptionalMs(process.env.PLAYWRITER_RELAY_IDLE_EXIT_MS, DEFAULT_RELAY_IDLE_EXIT_MS)
+  let idleTriggered = false
+  let idleCleanupInterval: ReturnType<typeof setInterval> | undefined
+
+  const activeTimeouts = [
+    resolvedSessionIdleMs > 0 ? resolvedSessionIdleMs : Number.POSITIVE_INFINITY,
+    onIdle && resolvedRelayIdleExitMs > 0 ? resolvedRelayIdleExitMs : Number.POSITIVE_INFINITY,
+  ]
+  const shortestIdleTimeout = Math.min(...activeTimeouts)
+  if (Number.isFinite(shortestIdleTimeout)) {
+    const idleCheckMs = Math.min(60_000, Math.max(25, Math.floor(shortestIdleTimeout / 2)))
+    idleCleanupInterval = setInterval(async () => {
+      try {
+        if (resolvedSessionIdleMs > 0 && executorManager) {
+          const deleted = await executorManager.deleteIdleSessions({
+            idleTimeoutMs: resolvedSessionIdleMs,
+            excludeIds: new Set(cloudSessionTracking.keys()),
+          })
+          for (const sessionId of deleted) {
+            logger?.log(`[Relay] Disposed idle session ${sessionId}`)
+          }
+        }
+
+        if (!onIdle || resolvedRelayIdleExitMs <= 0 || idleTriggered) {
+          return
+        }
+
+        const isRelayIdle =
+          activeExecutes === 0 &&
+          (executorManager?.size() ?? 0) === 0 &&
+          store.getState().playwrightClients.size === 0 &&
+          screencasts.size === 0 &&
+          nativeRecordings.size === 0 &&
+          remoteDials.size === 0 &&
+          cloudSessionTracking.size === 0
+
+        if (!isRelayIdle) {
+          relayIdleSince = null
+          return
+        }
+
+        const now = Date.now()
+        relayIdleSince ??= now
+        if (now - relayIdleSince >= resolvedRelayIdleExitMs) {
+          idleTriggered = true
+          logger?.log(`[Relay] Idle for ${Math.round((now - relayIdleSince) / 1000)}s with no active sessions; exiting`)
+          onIdle()
+        }
+      } catch (error) {
+        logger?.error('[Relay] Idle cleanup failed:', error)
+      }
+    }, idleCheckMs)
+    idleCleanupInterval.unref()
+  }
 
   const relayServer: RelayServer = {
     close() {
@@ -3955,6 +4066,9 @@ export async function startPlayWriterCDPRelayServer({
       })
       clearInterval(cloudIdleInterval)
       clearInterval(headlessIdleInterval)
+      if (idleCleanupInterval) {
+        clearInterval(idleCleanupInterval)
+      }
       cloudSessionTracking.clear()
       persistCloudSessions() // Remove the file on graceful shutdown
       server.close()

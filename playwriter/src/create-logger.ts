@@ -14,7 +14,7 @@ export type Logger = {
 }
 
 /** The log moves to `<path>.1` on start and when it grows past this size. */
-const MAX_LOG_BYTES = 20 * 1024 * 1024
+const MAX_LOG_BYTES = 2 * 1024 * 1024
 
 function rotateLogFile(filePath: string) {
   try {
@@ -59,9 +59,20 @@ export function createFileLogger({ logFilePath }: { logFilePath?: string } = {})
     return chunk
   }
 
-  // Sync append: an async write in flight would be lost on process.exit, and could race with rotation.
+  const stopFlushTimer = (): void => {
+    if (flushTimer) {
+      clearInterval(flushTimer)
+      flushTimer = undefined
+    }
+  }
+
   const flushBuffer = async (): Promise<void> => {
-    flushSync()
+    const chunk = takeChunk()
+    if (!chunk) {
+      stopFlushTimer()
+      return
+    }
+    await fs.promises.appendFile(resolvedLogFilePath, chunk, { mode: PRIVATE_FILE_MODE }).catch(() => {})
   }
 
   const log = (...args: unknown[]): Promise<void> => {
@@ -72,7 +83,7 @@ export function createFileLogger({ logFilePath }: { logFilePath?: string } = {})
         return redactRemoteControlSecrets(value)
       })
       .join(' ')
-    buffer.push(stripAnsi(message))
+    buffer.push(message.includes('\u001b') ? stripAnsi(message) : message)
     if (!flushTimer) {
       flushTimer = setInterval(() => {
         queue = queue.then(flushBuffer)
@@ -83,10 +94,7 @@ export function createFileLogger({ logFilePath }: { logFilePath?: string } = {})
   }
 
   const flush = async (): Promise<void> => {
-    if (flushTimer) {
-      clearInterval(flushTimer)
-      flushTimer = undefined
-    }
+    stopFlushTimer()
     queue = queue.then(flushBuffer)
     await queue
   }

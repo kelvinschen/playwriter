@@ -33,6 +33,8 @@ export async function startServer({
       sessionCounterFile: defaultSessionCounterPath(port),
       // A newer CLI drained this relay to replace it.
       onDrained: () => void shutdown(),
+      // Exit gracefully after extended inactivity; CLI restarts the daemon on demand.
+      onIdle: () => void shutdown(),
     })
   } catch (err: unknown) {
     // When two relay processes race to start (issue #75), the loser gets
@@ -58,7 +60,7 @@ export async function startServer({
   console.log(
     isCdpLogEnabled()
       ? `CDP logs are being written to: ${LOG_CDP_FILE_PATH}`
-      : 'CDP logs are disabled (PLAYWRITER_CDP_LOG=0)',
+      : 'CDP logs are disabled (set PLAYWRITER_CDP_LOG=1 to enable)',
   )
 
   startRelayTelemetry()

@@ -42,9 +42,9 @@ const TELEMETRY_ID_PATH = path.join(os.homedir(), '.playwriter', 'telemetry-id')
 const USAGE_REPORT_INTERVAL_MS = 60 * 60 * 1000
 
 export const TELEMETRY_ENABLED = (() => {
-  const optOut = process.env.PLAYWRITER_TELEMETRY?.toLowerCase()
+  const optIn = process.env.PLAYWRITER_TELEMETRY?.toLowerCase()
   const doNotTrack = process.env.DO_NOT_TRACK?.toLowerCase()
-  return optOut !== '0' && optOut !== 'false' && doNotTrack !== '1' && doNotTrack !== 'true'
+  return (optIn === '1' || optIn === 'true') && doNotTrack !== '1' && doNotTrack !== 'true'
 })()
 
 const FLUSH_INTERVAL_MS = 10_000

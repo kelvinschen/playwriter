@@ -10,6 +10,7 @@ export type CdpLogEntry = {
 }
 
 export type CdpLogger = {
+  readonly enabled: boolean
   log(entry: CdpLogEntry): void
   /** Wait for all pending writes (and any in-flight rotation) to complete */
   flush(): Promise<void>
@@ -29,7 +30,7 @@ const BUDGET_EXCEEDED = Symbol('cdp-log-budget-exceeded')
 
 export function isCdpLogEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env.PLAYWRITER_CDP_LOG?.toLowerCase()
-  return value !== '0' && value !== 'false'
+  return value === '1' || value === 'true'
 }
 
 function truncateString(value: string, maxLength: number): string {
@@ -203,6 +204,7 @@ export function createCdpLogger({
   const resolvedLogFilePath = logFilePath || LOG_CDP_FILE_PATH
   if (!(enabled ?? isCdpLogEnabled())) {
     return {
+      enabled: false,
       log: () => {},
       flush: async () => {},
       logFilePath: resolvedLogFilePath,
@@ -244,8 +246,16 @@ export function createCdpLogger({
     }
   }
 
+  const stopFlushTimer = (): void => {
+    if (flushTimer) {
+      clearInterval(flushTimer)
+      flushTimer = undefined
+    }
+  }
+
   const flushBuffer = async (): Promise<void> => {
     if (buffer.length === 0) {
+      stopFlushTimer()
       return
     }
     const lines = buffer
@@ -289,15 +299,13 @@ export function createCdpLogger({
   }
 
   const flush = async (): Promise<void> => {
-    if (flushTimer) {
-      clearInterval(flushTimer)
-      flushTimer = undefined
-    }
+    stopFlushTimer()
     queue = queue.then(flushBuffer)
     await queue
   }
 
   return {
+    enabled: true,
     log,
     flush,
     logFilePath: resolvedLogFilePath,

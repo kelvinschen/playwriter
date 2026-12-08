@@ -301,7 +301,9 @@ function isDisconnectionError(error: Error): boolean {
   return false
 }
 
-const MAX_LOGS_PER_PAGE = 5000
+const MAX_LOGS_PER_PAGE = 500
+const MAX_LOG_ENTRY_LENGTH = 2000
+const MAX_SNAPSHOTS_PER_PAGE = 8
 // Sum of page.waitForTimeout() in one execute call above which we suggest real waits
 const FIXED_WAIT_WARNING_MS = 3000
 
@@ -1135,7 +1137,11 @@ export class PlaywrightExecutor {
       this.browserLogs.set(options.page, [])
     }
     const pageLogs = this.browserLogs.get(options.page)!
-    pageLogs.push(options.logEntry)
+    const entry =
+      options.logEntry.length > MAX_LOG_ENTRY_LENGTH
+        ? `${options.logEntry.slice(0, MAX_LOG_ENTRY_LENGTH)}…[truncated ${options.logEntry.length - MAX_LOG_ENTRY_LENGTH} chars]`
+        : options.logEntry
+    pageLogs.push(entry)
     if (pageLogs.length > MAX_LOGS_PER_PAGE) {
       pageLogs.shift()
       // Decrement cursor so it stays in sync with the shifted array.
@@ -1670,7 +1676,14 @@ export class PlaywrightExecutor {
         }
         const previousSnapshot = shouldCacheSnapshot ? pageSnapshots.get(snapshotKey) : undefined
         if (shouldCacheSnapshot) {
+          pageSnapshots.delete(snapshotKey)
           pageSnapshots.set(snapshotKey, snapshotStr)
+          if (pageSnapshots.size > MAX_SNAPSHOTS_PER_PAGE) {
+            const oldestKey = pageSnapshots.keys().next().value
+            if (oldestKey !== undefined) {
+              pageSnapshots.delete(oldestKey)
+            }
+          }
         }
 
         // Diff defaults off when search is provided, but agent can explicitly enable both
@@ -2540,6 +2553,30 @@ export class ExecutorManager {
       }
     }
     return deleted
+  }
+
+  /** Delete non-headless sessions idle longer than idleTimeoutMs. */
+  async deleteIdleSessions({
+    idleTimeoutMs,
+    excludeIds,
+  }: {
+    idleTimeoutMs: number
+    excludeIds?: ReadonlySet<string>
+  }): Promise<string[]> {
+    const deleted: string[] = []
+    for (const [sessionId, executor] of [...this.executors]) {
+      if (executor.isHeadlessMode() || excludeIds?.has(sessionId) || executor.idleMs() <= idleTimeoutMs) {
+        continue
+      }
+      if (await this.deleteExecutor(sessionId)) {
+        deleted.push(sessionId)
+      }
+    }
+    return deleted
+  }
+
+  size(): number {
+    return this.executors.size
   }
 
   async disposeAll(): Promise<void> {

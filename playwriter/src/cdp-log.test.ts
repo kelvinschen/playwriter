@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { createCdpLogger, type CdpLogEntry } from './cdp-log.js'
+import { createCdpLogger, isCdpLogEnabled, type CdpLogEntry } from './cdp-log.js'
 import { createFileLogger } from './create-logger.js'
 
 function makeTmpDir() {
@@ -203,24 +203,36 @@ async function withTempLogDir(run: (ctx: { tmpDir: string; logFile: string }) =>
   }
 }
 
-describe('CDP log bounds and opt-out', () => {
-  it('supports PLAYWRITER_CDP_LOG=0/false and leaves the filesystem untouched', () =>
+describe('CDP log bounds and opt-in', () => {
+  it('defaults to disabled and only writes when PLAYWRITER_CDP_LOG=1/true', () =>
     withTempLogDir(async ({ tmpDir }) => {
       const missingFile = path.join(tmpDir, 'nested', 'cdp.jsonl')
       const existingFile = path.join(tmpDir, 'existing.jsonl')
+      const enabledFile = path.join(tmpDir, 'enabled.jsonl')
       fs.writeFileSync(existingFile, 'sentinel\n')
 
-      vi.stubEnv('PLAYWRITER_CDP_LOG', '0')
+      vi.stubEnv('PLAYWRITER_CDP_LOG', '')
+      expect(isCdpLogEnabled()).toBe(false)
       const logger1 = createCdpLogger({ logFilePath: missingFile })
+      expect(logger1.enabled).toBe(false)
       logger1.log(makeEntry(1))
       await logger1.flush()
       expect(fs.existsSync(missingFile)).toBe(false)
 
-      vi.stubEnv('PLAYWRITER_CDP_LOG', 'false')
+      vi.stubEnv('PLAYWRITER_CDP_LOG', '0')
       const logger2 = createCdpLogger({ logFilePath: existingFile })
+      expect(logger2.enabled).toBe(false)
       logger2.log(makeEntry(2))
       await logger2.flush()
       expect(fs.readFileSync(existingFile, 'utf-8')).toBe('sentinel\n')
+
+      vi.stubEnv('PLAYWRITER_CDP_LOG', '1')
+      expect(isCdpLogEnabled()).toBe(true)
+      const logger3 = createCdpLogger({ logFilePath: enabledFile })
+      expect(logger3.enabled).toBe(true)
+      logger3.log(makeEntry(3))
+      await logger3.flush()
+      expect(readIds(enabledFile)).toEqual([3])
     }))
 
   it('preserves explicit PLAYWRITER_CDP_LOG_MAX_STRING_LENGTH=0', () =>
