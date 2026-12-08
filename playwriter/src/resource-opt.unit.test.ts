@@ -41,6 +41,31 @@ describe('Personal lite resource optimizations', () => {
     await manager.disposeAll()
   })
 
+  it('ExecutorManager.deleteIdleSessions supports per-session dynamic timeouts', async () => {
+    const manager = new ExecutorManager({ cdpConfig: { port: 19988 } })
+    manager.getExecutor({
+      sessionId: 'with-tab',
+      sessionMetadata: { extensionId: 'ext-active', browser: 'Chrome', profile: null },
+    })
+    manager.getExecutor({
+      sessionId: 'no-tabs',
+      sessionMetadata: { extensionId: 'ext-empty', browser: 'Chrome', profile: null },
+    })
+
+    await new Promise((r) => setTimeout(r, 40))
+
+    const deleted = await manager.deleteIdleSessions({
+      getIdleTimeoutMs: ({ executor }) =>
+        executor.getSessionMetadata().extensionId === 'ext-empty' ? 20 : 60_000,
+    })
+
+    expect(deleted).toEqual(['no-tabs'])
+    expect(manager.getSession('with-tab')).not.toBeNull()
+    expect(manager.getSession('no-tabs')).toBeNull()
+
+    await manager.disposeAll()
+  })
+
   it('Relay server invokes onIdle after relayIdleExitMs with no active sessions or clients', async () => {
     const port = await getFreePort()
     let idleCalled = false

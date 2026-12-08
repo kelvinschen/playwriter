@@ -173,8 +173,9 @@ const VERBOSE_CDP_LOG_ENABLED = (() => {
 
 const EXTENSION_PING_PAYLOAD = JSON.stringify({ method: 'ping' })
 const EXTENSION_PING_INTERVAL_MS = 15_000
-const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 15 * 60 * 1000
-const DEFAULT_RELAY_IDLE_EXIT_MS = 5 * 60 * 1000
+const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 60 * 60 * 1000
+const DEFAULT_NO_TABS_SESSION_IDLE_TIMEOUT_MS = 3 * 60 * 1000
+const DEFAULT_RELAY_IDLE_EXIT_MS = 60 * 1000
 
 function parseOptionalMs(envValue: string | undefined, fallbackMs: number): number {
   if (envValue === undefined || envValue.trim() === '') {
@@ -203,6 +204,7 @@ export async function startPlayWriterCDPRelayServer({
   onDrained,
   onIdle,
   sessionIdleTimeoutMs,
+  noTabsSessionIdleTimeoutMs,
   relayIdleExitMs,
   extensionTimeouts,
 }: {
@@ -217,8 +219,10 @@ export async function startPlayWriterCDPRelayServer({
   onDrained?: () => void
   /** Called when the relay has had no sessions, clients, or recordings for relayIdleExitMs. */
   onIdle?: () => void
-  /** Idle timeout before local extension sessions are disposed (0 disables). */
+  /** Idle timeout before local sessions with attached tabs are disposed (0 disables). */
   sessionIdleTimeoutMs?: number
+  /** Shorter idle timeout once an extension session has zero attached tabs (0 disables fast cleanup). */
+  noTabsSessionIdleTimeoutMs?: number
   /** Idle timeout before calling onIdle when relay has no active sessions/clients (0 disables). */
   relayIdleExitMs?: number
   /** Timeouts for commands forwarded to the extension, in ms. Tests pass short values */
@@ -3985,6 +3989,9 @@ export async function startPlayWriterCDPRelayServer({
 
   const resolvedSessionIdleMs =
     sessionIdleTimeoutMs ?? parseOptionalMs(process.env.PLAYWRITER_SESSION_IDLE_MS, DEFAULT_SESSION_IDLE_TIMEOUT_MS)
+  const resolvedNoTabsSessionIdleMs =
+    noTabsSessionIdleTimeoutMs ??
+    parseOptionalMs(process.env.PLAYWRITER_NO_TABS_SESSION_IDLE_MS, DEFAULT_NO_TABS_SESSION_IDLE_TIMEOUT_MS)
   const resolvedRelayIdleExitMs =
     relayIdleExitMs ?? parseOptionalMs(process.env.PLAYWRITER_RELAY_IDLE_EXIT_MS, DEFAULT_RELAY_IDLE_EXIT_MS)
   let idleTriggered = false
@@ -3992,6 +3999,7 @@ export async function startPlayWriterCDPRelayServer({
 
   const activeTimeouts = [
     resolvedSessionIdleMs > 0 ? resolvedSessionIdleMs : Number.POSITIVE_INFINITY,
+    resolvedNoTabsSessionIdleMs > 0 ? resolvedNoTabsSessionIdleMs : Number.POSITIVE_INFINITY,
     onIdle && resolvedRelayIdleExitMs > 0 ? resolvedRelayIdleExitMs : Number.POSITIVE_INFINITY,
   ]
   const shortestIdleTimeout = Math.min(...activeTimeouts)
@@ -3999,10 +4007,26 @@ export async function startPlayWriterCDPRelayServer({
     const idleCheckMs = Math.min(60_000, Math.max(25, Math.floor(shortestIdleTimeout / 2)))
     idleCleanupInterval = setInterval(async () => {
       try {
-        if (resolvedSessionIdleMs > 0 && executorManager) {
+        if ((resolvedSessionIdleMs > 0 || resolvedNoTabsSessionIdleMs > 0) && executorManager) {
           const deleted = await executorManager.deleteIdleSessions({
-            idleTimeoutMs: resolvedSessionIdleMs,
             excludeIds: new Set(cloudSessionTracking.keys()),
+            getIdleTimeoutMs: ({ executor }) => {
+              const extensionId = executor.getSessionMetadata().extensionId
+              if (!extensionId) {
+                return resolvedSessionIdleMs
+              }
+              const ext = getExtensionConnection(extensionId)
+              const hasAttachedTabs = (ext?.connectedTargets.size ?? 0) > 0
+              if (hasAttachedTabs) {
+                return resolvedSessionIdleMs
+              }
+              if (resolvedNoTabsSessionIdleMs > 0) {
+                return resolvedSessionIdleMs > 0
+                  ? Math.min(resolvedSessionIdleMs, resolvedNoTabsSessionIdleMs)
+                  : resolvedNoTabsSessionIdleMs
+              }
+              return resolvedSessionIdleMs
+            },
           })
           for (const sessionId of deleted) {
             logger?.log(`[Relay] Disposed idle session ${sessionId}`)

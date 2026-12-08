@@ -2555,17 +2555,23 @@ export class ExecutorManager {
     return deleted
   }
 
-  /** Delete non-headless sessions idle longer than idleTimeoutMs. */
+  /** Delete non-headless sessions idle longer than their resolved timeout (<= 0 skips). */
   async deleteIdleSessions({
     idleTimeoutMs,
+    getIdleTimeoutMs,
     excludeIds,
   }: {
-    idleTimeoutMs: number
+    idleTimeoutMs?: number
+    getIdleTimeoutMs?: (ctx: { sessionId: string; executor: PlaywrightExecutor }) => number
     excludeIds?: ReadonlySet<string>
   }): Promise<string[]> {
     const deleted: string[] = []
     for (const [sessionId, executor] of [...this.executors]) {
-      if (executor.isHeadlessMode() || excludeIds?.has(sessionId) || executor.idleMs() <= idleTimeoutMs) {
+      if (executor.isHeadlessMode() || excludeIds?.has(sessionId)) {
+        continue
+      }
+      const timeoutMs = getIdleTimeoutMs ? getIdleTimeoutMs({ sessionId, executor }) : (idleTimeoutMs ?? 0)
+      if (timeoutMs <= 0 || executor.idleMs() <= timeoutMs) {
         continue
       }
       if (await this.deleteExecutor(sessionId)) {
